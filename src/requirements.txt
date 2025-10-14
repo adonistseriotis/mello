@@ -1,3 +1,4 @@
 pypdf
 opensearch-py
 aws_requests_auth
+typing-extensions

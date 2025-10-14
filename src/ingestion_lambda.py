@@ -13,7 +13,7 @@ OPENSEARCH_ENDPOINT = os.environ[
     "OPENSEARCH_ENDPOINT"
 ]  # e.g., 'xxxx.aoss.us-east-1.amazonaws.com'
 OPENSEARCH_INDEX = os.environ["OPENSEARCH_INDEX"]
-EMBEDDING_MODEL_ID = "amazon.titan-embed-text-v1"
+EMBEDDING_MODEL_ID = "amazon.titan-text-express-v1"
 
 # Initialize AWS clients
 s3 = boto3.client("s3")
@@ -69,7 +69,7 @@ def chunk_text(text, chunk_size=1000, overlap=200):
 
 def get_embedding(text_chunk):
     """Generates an embedding for a text chunk using Bedrock."""
-    body = json.dumps({"inputText": text_chunk})
+    body = json.dumps({"inputText": text_chunk, "dimensions": 1536})
     response = bedrock_runtime.invoke_model(
         body=body,
         modelId=EMBEDDING_MODEL_ID,

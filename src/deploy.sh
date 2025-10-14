@@ -31,3 +31,16 @@ aws s3 cp ingestion_lambda.zip s3://${CODE_BUCKET_NAME}/ingestion_lambda.zip
 aws s3 cp query_lambda.zip s3://${CODE_BUCKET_NAME}/query_lambda.zip
 
 echo "Lambda code uploaded to s3://${CODE_BUCKET_NAME}"
+
+aws lambda update-function-code \
+  --function-name RAG-PDF-Ingestion-Function \
+  --s3-bucket ${CODE_BUCKET_NAME} \
+  --s3-key ingestion_lambda.zip
+
+# Update the Query Lambda
+aws lambda update-function-code \
+  --function-name RAG-Query-Function \
+  --s3-bucket ${CODE_BUCKET_NAME} \
+  --s3-key query_lambda.zip
+
+echo "Updated lambda functions"

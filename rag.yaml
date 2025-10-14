@@ -16,23 +16,6 @@ Parameters:
 
 Resources:
   # ----------------------------------------------------------------
-  # S3 Bucket for Source PDFs
-  # ----------------------------------------------------------------
-  PDFBucket:
-    Type: AWS::S3::Bucket
-    Properties:
-      BucketName: !Sub "rag-pdf-source-${AWS::AccountId}"
-      NotificationConfiguration:
-        LambdaConfigurations:
-          - Event: 's3:ObjectCreated:*'
-            Function: !GetAtt IngestionLambda.Arn
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
-
-  # ----------------------------------------------------------------
   # IAM Role for Lambda Functions
   # ----------------------------------------------------------------
   LambdaExecutionRole:
@@ -56,7 +39,11 @@ Resources:
               - Effect: Allow
                 Action:
                   - s3:GetObject
-                Resource: !Sub "arn:aws:s3:::${PDFBucket}/*"
+                Resource: !Sub "arn:aws:s3:::rag-pdf-source-${AWS::AccountId}/*"
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::rag-pdf-source-${AWS::AccountId}"
               - Effect: Allow
                 Action:
                   - bedrock:InvokeModel
@@ -76,7 +63,7 @@ Resources:
       Type: encryption
       Policy: !Sub |
         {
-          "Rules": [{"ResourceType": "collection", "Resource": ["collection/${OpenSearchCollectionName}"]}],
+          "Rules": [{"ResourceType": "collection", "Resource": ["collection/pdf-rag-collection"]}],
           "AWSOwnedKey": true
         }
 
@@ -86,49 +73,53 @@ Resources:
       Name: rag-network-policy
       Type: network
       Policy: !Sub |
-        {
-          "Rules": [
-            {"ResourceType": "collection", "Resource": ["collection/${OpenSearchCollectionName}"]},
-            {"ResourceType": "dashboard", "Resource": ["collection/${OpenSearchCollectionName}"]}
-          ],
-          "AllowFromPublic": true
-        }
+        [
+          {
+            "Rules": [
+              {"ResourceType": "collection", "Resource": ["collection/pdf-rag-collection"]},
+              {"ResourceType": "dashboard", "Resource": ["collection/pdf-rag-collection"]}
+            ],
+            "AllowFromPublic": true
+          }
+        ]
 
   OpenSearchDataAccessPolicy:
     Type: AWS::OpenSearchServerless::AccessPolicy
     Properties:
       Name: rag-data-access-policy
       Type: data
-      Policy: !Sub
-        - |
-          [
-            {
-              "Rules": [
-                {"ResourceType": "collection", "Resource": ["collection/${CollectionName}"], "Permission": ["aoss:*"]},
-                {"ResourceType": "index", "Resource": ["index/${CollectionName}/*"], "Permission": ["aoss:*"]}
-              ],
-              "Principal": ["${PrincipalArn}"]
-            }
-          ]
-        - CollectionName: !Ref OpenSearchCollectionName
-          PrincipalArn: !GetAtt LambdaExecutionRole.Arn
-
-  OpenSearchCollectionName:
-    Type: AWS::SSM::Parameter # Using SSM Parameter to hold the collection name
-    Properties:
-      Name: /rag-app/opensearch-collection-name
-      Type: String
-      Value: "pdf-rag-collection"
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {"ResourceType": "collection", "Resource": ["collection/pdf-rag-collection"], "Permission": ["aoss:*"]},
+              {"ResourceType": "index", "Resource": ["index/pdf-rag-collection/*"], "Permission": ["aoss:*"]}
+            ],
+            "Principal": ["${LambdaExecutionRole.Arn}"]
+          }
+        ]
 
   OpenSearchCollection:
     Type: AWS::OpenSearchServerless::Collection
     Properties:
-      Name: !Ref OpenSearchCollectionName
+      Name: pdf-rag-collection
       Type: VECTORSEARCH
     DependsOn:
       - OpenSearchEncryptionPolicy
       - OpenSearchNetworkPolicy
-      # - OpenSearchDataAccessPolicy
+
+  # ----------------------------------------------------------------
+  # S3 Bucket for Source PDFs (No notification configuration)
+  # ----------------------------------------------------------------
+  PDFBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "rag-pdf-source-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
 
   # ----------------------------------------------------------------
   # Lambda Functions
@@ -175,15 +166,15 @@ Resources:
     Type: AWS::Lambda::Permission
     Properties:
       Action: lambda:InvokeFunction
-      FunctionName: !GetAtt IngestionLambda.Arn
+      FunctionName: !Ref IngestionLambda
       Principal: s3.amazonaws.com
-      SourceArn: !GetAtt PDFBucket.Arn
+      SourceArn: !Sub "arn:aws:s3:::rag-pdf-source-${AWS::AccountId}"
 
   ApiGatewayInvokePermission:
     Type: AWS::Lambda::Permission
     Properties:
       Action: lambda:InvokeFunction
-      FunctionName: !GetAtt QueryLambda.Arn
+      FunctionName: !Ref QueryLambda
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*"
 
@@ -234,3 +225,15 @@ Outputs:
   ApiEndpointUrl:
     Description: The endpoint URL for the RAG API.
     Value: !Sub "${HttpApi.ApiEndpoint}/query"
+  OpenSearchCollectionEndpoint:
+    Description: The endpoint for the OpenSearch collection.
+    Value: !GetAtt OpenSearchCollection.CollectionEndpoint
+  LambdaExecutionRoleArn:
+    Description: The ARN of the Lambda execution role.
+    Value: !GetAtt LambdaExecutionRole.Arn
+  IngestionLambdaArn:
+    Description: The ARN of the ingestion Lambda function.
+    Value: !GetAtt IngestionLambda.Arn
+  PostDeploymentInstructions:
+    Description: Manual step required after stack creation
+    Value: "After stack creation, go to S3 console, select the bucket, Properties tab, Event notifications, and add a notification to trigger the IngestionLambda on ObjectCreated events."
