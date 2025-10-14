@@ -1,0 +1,236 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Deploys a serverless Retrieval-Augmented Generation (RAG) pipeline for PDFs
+  using S3, Lambda, Amazon OpenSearch Serverless, and Amazon Bedrock.
+
+Parameters:
+  LambdaCodeS3Bucket:
+    Type: String
+    Description: The S3 bucket where our Lambda deployment packages (.zip) are stored.
+  IngestionLambdaS3Key:
+    Type: String
+    Description: The S3 key for the ingestion Lambda deployment package (e.g., ingestion_lambda.zip).
+  QueryLambdaS3Key:
+    Type: String
+    Description: The S3 key for the query Lambda deployment package (e.g., query_lambda.zip).
+
+Resources:
+  # ----------------------------------------------------------------
+  # S3 Bucket for Source PDFs
+  # ----------------------------------------------------------------
+  PDFBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "rag-pdf-source-${AWS::AccountId}"
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: 's3:ObjectCreated:*'
+            Function: !GetAtt IngestionLambda.Arn
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ----------------------------------------------------------------
+  # IAM Role for Lambda Functions
+  # ----------------------------------------------------------------
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: RAGLambdaExecutionRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RAGLambdaPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${PDFBucket}/*"
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/*"
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                Resource: !Sub "arn:aws:aoss:${AWS::Region}:${AWS::AccountId}:collection/*"
+
+  # ----------------------------------------------------------------
+  # OpenSearch Serverless Vector Store
+  # ----------------------------------------------------------------
+  OpenSearchEncryptionPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: rag-encryption-policy
+      Type: encryption
+      Policy: !Sub |
+        {
+          "Rules": [{"ResourceType": "collection", "Resource": ["collection/${OpenSearchCollectionName}"]}],
+          "AWSOwnedKey": true
+        }
+
+  OpenSearchNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: rag-network-policy
+      Type: network
+      Policy: !Sub |
+        {
+          "Rules": [
+            {"ResourceType": "collection", "Resource": ["collection/${OpenSearchCollectionName}"]},
+            {"ResourceType": "dashboard", "Resource": ["collection/${OpenSearchCollectionName}"]}
+          ],
+          "AllowFromPublic": true
+        }
+
+  OpenSearchDataAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    Properties:
+      Name: rag-data-access-policy
+      Type: data
+      Policy: !Sub
+        - |
+          [
+            {
+              "Rules": [
+                {"ResourceType": "collection", "Resource": ["collection/${CollectionName}"], "Permission": ["aoss:*"]},
+                {"ResourceType": "index", "Resource": ["index/${CollectionName}/*"], "Permission": ["aoss:*"]}
+              ],
+              "Principal": ["${PrincipalArn}"]
+            }
+          ]
+        - CollectionName: !Ref OpenSearchCollectionName
+          PrincipalArn: !GetAtt LambdaExecutionRole.Arn
+
+  OpenSearchCollectionName:
+    Type: AWS::SSM::Parameter # Using SSM Parameter to hold the collection name
+    Properties:
+      Name: /rag-app/opensearch-collection-name
+      Type: String
+      Value: "pdf-rag-collection"
+
+  OpenSearchCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    Properties:
+      Name: !Ref OpenSearchCollectionName
+      Type: VECTORSEARCH
+    DependsOn:
+      - OpenSearchEncryptionPolicy
+      - OpenSearchNetworkPolicy
+      # - OpenSearchDataAccessPolicy
+
+  # ----------------------------------------------------------------
+  # Lambda Functions
+  # ----------------------------------------------------------------
+  IngestionLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: RAG-PDF-Ingestion-Function
+      Runtime: python3.9
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Handler: ingestion_lambda.handler
+      Code:
+        S3Bucket: !Ref LambdaCodeS3Bucket
+        S3Key: !Ref IngestionLambdaS3Key
+      Timeout: 300
+      MemorySize: 512
+      Environment:
+        Variables:
+          S3_BUCKET_NAME: !Ref PDFBucket
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchCollection.CollectionEndpoint
+          OPENSEARCH_INDEX: "pdf_index"
+
+  QueryLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: RAG-Query-Function
+      Runtime: python3.9
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Handler: query_lambda.handler
+      Code:
+        S3Bucket: !Ref LambdaCodeS3Bucket
+        S3Key: !Ref QueryLambdaS3Key
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchCollection.CollectionEndpoint
+          OPENSEARCH_INDEX: "pdf_index"
+
+  # ----------------------------------------------------------------
+  # Permissions for Triggers
+  # ----------------------------------------------------------------
+  S3InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt IngestionLambda.Arn
+      Principal: s3.amazonaws.com
+      SourceArn: !GetAtt PDFBucket.Arn
+
+  ApiGatewayInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt QueryLambda.Arn
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*"
+
+  # ----------------------------------------------------------------
+  # API Gateway (HTTP API)
+  # ----------------------------------------------------------------
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: RAG-PDF-API
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowMethods:
+          - POST
+          - GET
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt QueryLambda.Arn
+      PayloadFormatVersion: '2.0'
+
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'POST /query'
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+
+Outputs:
+  S3BucketName:
+    Description: S3 bucket for uploading source PDF documents.
+    Value: !Ref PDFBucket
+  ApiEndpointUrl:
+    Description: The endpoint URL for the RAG API.
+    Value: !Sub "${HttpApi.ApiEndpoint}/query"
